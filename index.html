@@ -32,9 +32,10 @@ canvas{max-width:100%;display:block;margin:auto}
 <label>柄以外の層・余白の色<select id="base"></select></label>
 <h2>重ね色（自動）</h2>
 <label>色を重ねて中間色を作る<input type="checkbox" id="stack" checked></label>
-<label>重ねる基準（大きいほど重ねにくい）<input type="range" id="th" min="30" max="220" value="100"></label>
+<label>重ねる基準（大きいほど重ねにくい）<input type="range" id="th" min="5" max="60" value="25"></label>
 <p>4色を重ねて作れる中間色は自動で使います。下の設定は、暗い方（メイン色）を上下どちらにするかです。</p>
 <label>重ねる方向<select id="dir"><option value="top">メイン色を上</option><option value="bottom">メイン色を下</option></select></label>
+<label>似た色をまとめる強さ<input type="range" id="merge" min="4" max="35" value="14"></label>
 <h2>形</h2>
 <label>穴をつける<input type="checkbox" id="hole" checked></label>
 <label>穴の直径 mm<input type="number" id="hd" value="3" min="1" step="0.5"></label>
@@ -98,7 +99,7 @@ function cut(){
 }
 $('src').onclick=e=>{const s=$('src'),r=s.getBoundingClientRect(),i=((e.clientX-r.left)/r.width*s.width|0),j=((e.clientY-r.top)/r.height*s.height|0),o=(j*s.width+i)*4;$('bgColor').value=hex([raw[o],raw[o+1],raw[o+2]]);$('bgOn').checked=true;cut();later()};
 for(const id of ['bgOn','bgColor','tol','edge'])$(id).onchange=()=>{cut();later()};
-for(const id of ['base','dir','hole','hd','hm','margin','stack','th','thick','pitch','size','res','pmode','pn'])$(id).onchange=later;
+for(const id of ['base','dir','hole','hd','hm','margin','stack','th','merge','thick','pitch','size','res','pmode','pn'])$(id).onchange=later;
 
 $('auto').onclick=()=>{
  if(!img)return;
@@ -112,6 +113,33 @@ $('auto').onclick=()=>{
  c.forEach((v,i)=>colors[i]=hex(v));drawColors();later();
 };
 
+function lab(c){
+ const [r,g,b]=c.map(v=>{v/=255;return v<=.04045?v/12.92:((v+.055)/1.055)**2.4});
+ const f=v=>v>.008856?Math.cbrt(v):7.787*v+16/116;
+ const x=f((.4124*r+.3576*g+.1805*b)/.95047),y=f(.2126*r+.7152*g+.0722*b),z=f((.0193*r+.1192*g+.9505*b)/1.08883);
+ const L=116*y-16,k=Math.min(1,Math.max(0,L)/45); // 暗い色は色味の差を小さく扱う
+ return [L,500*(x-y)*k,200*(y-z)*k];
+}
+const dist=(a,b)=>Math.hypot(a[0]-b[0],a[1]-b[1],a[2]-b[2]);
+// 色の境目にある頂点を動かして階段状のガタガタをならす
+function smooth(t,G){
+ const W=G+1,V=W*W,nb=new Int32Array(V*4),deg=new Uint8Array(V);
+ const link=(a,b)=>{nb[a*4+deg[a]++]=b;nb[b*4+deg[b]++]=a};
+ const at=(x,y)=>x<0||y<0||x>=G||y>=G?-1:t[y*G+x];
+ for(let y=0;y<=G;y++)for(let x=0;x<=G;x++){
+  if(x<G&&at(x,y-1)!=at(x,y))link(y*W+x,y*W+x+1);
+  if(y<G&&at(x-1,y)!=at(x,y))link(y*W+x,(y+1)*W+x);
+ }
+ const list=[],px=new Float64Array(V),py=new Float64Array(V);
+ for(let i=0;i<V;i++){px[i]=i%W;py[i]=i/W|0;if(deg[i]==2)list.push(i)}
+ const nx=new Float64Array(list.length),ny=nx.slice(),clamp=(v,o)=>Math.min(o+1,Math.max(o-1,v));
+ for(let it=0;it<40;it++){
+  const f=it%2?-.53:.5;
+  list.forEach((i,n)=>{const a=nb[i*4],b=nb[i*4+1];nx[n]=px[i]+f*((px[a]+px[b])/2-px[i]);ny[n]=py[i]+f*((py[a]+py[b])/2-py[i])});
+  list.forEach((i,n)=>{px[i]=clamp(nx[n],i%W);py[i]=clamp(ny[n],i/W|0)});
+ }
+ return {px,py};
+}
 // 距離変換（各マスから一番近いマスクまでの距離の2乗）
 function edt(m,G){
  const out=new Float64Array(G*G),f=new Float64Array(G),v=new Int32Array(G),z=new Float64Array(G+1);
@@ -194,22 +222,27 @@ function build(){
    types.at(-1).note=`色${up+1}×${n}層 ＋ 色${down+1}×${depth-n}層`;
   }
  }
- const pal=types.slice(1).map(t=>rgb(t.view)),t=new Int8Array(G*G).fill(-1);
- for(let i=0;i<G*G;i++)if(out[i]){
-  if(!fg[i]){t[i]=0;continue}
-  const dist=j=>(pal[j][0]-pix[i*4])**2+(pal[j][1]-pix[i*4+1])**2+(pal[j][2]-pix[i*4+2])**2;
-  let best=0;for(let j=1;j<4;j++)if(dist(j)<dist(best))best=j;
-  // 近い単色がないときだけ重ね色を使う
-  if(dist(best)>(+$('th').value)**2)for(let j=4;j<pal.length;j++)if(dist(j)<dist(best))best=j;
-  t[i]=best+1;
+ const pal=types.slice(1).map(q=>lab(rgb(q.view))),t=new Int8Array(G*G).fill(-1),th=+$('th').value,merge=+$('merge').value;
+ // 印刷色の選択（近い単色がないときだけ重ね色）
+ const pick=c=>{let best=0;for(let j=1;j<4;j++)if(dist(c,pal[j])<dist(c,pal[best]))best=j;if(dist(c,pal[best])>th)for(let j=4;j<pal.length;j++)if(dist(c,pal[j])<dist(c,pal[best]))best=j;return best+1};
+ // 画像内の似た色を先にひとまとめにして、画質による色ムラを消す
+ const bins=new Map(),keyOf=i=>(pix[i*4]>>3)<<10|(pix[i*4+1]>>3)<<5|pix[i*4+2]>>3;
+ for(let i=0;i<G*G;i++)if(out[i]&&fg[i]){const key=keyOf(i);let q=bins.get(key);if(!q)bins.set(key,q=[0,0,0,0,key]);q[0]+=pix[i*4];q[1]+=pix[i*4+1];q[2]+=pix[i*4+2];q[3]++}
+ const leaders=[],map=new Map();
+ for(const q of [...bins.values()].sort((m,n)=>n[3]-m[3])){
+  const c=lab([q[0]/q[3],q[1]/q[3],q[2]/q[3]]);
+  let l=null,ld=merge;for(const m of leaders){const d=dist(c,m.c);if(d<ld){ld=d;l=m}}
+  if(!l)leaders.push(l={c,type:pick(c)});
+  map.set(q[4],l.type);
  }
- // 境目に出る細かい別色を周りの色にそろえる
- const src=t.slice();
- for(let i=G+1;i<G*(G-1)-1;i++){
-  if(src[i]<0||!fg[i])continue;
-  const n={};let same=0,top2=-1,cnt=0;
-  for(const o of [-G-1,-G,-G+1,-1,1,G-1,G,G+1]){const q=src[i+o];if(q<0)continue;if(q==src[i])same++;else{n[q]=(n[q]||0)+1;if(n[q]>cnt){cnt=n[q];top2=q}}}
-  if(same<=2&&cnt>=4)t[i]=top2;
+ for(let i=0;i<G*G;i++)if(out[i])t[i]=fg[i]?map.get(keyOf(i)):0;
+ // 色の境目の細いにじみや点を周りの色にそろえる（5×5の多数決）
+ const src=t.slice(),n=new Int32Array(128);
+ for(let y=2;y<G-2;y++)for(let x=2;x<G-2;x++){
+  const i=y*G+x;if(src[i]<0||!fg[i])continue;
+  n.fill(0);let best=src[i];
+  for(let v=-2;v<=2;v++)for(let u=-2;u<=2;u++){const q=src[i+v*G+u];if(q>=0&&++n[q]>n[best])best=q}
+  if(n[src[i]]<=8)t[i]=best;
  }
  const sc=k/cell,bw=box.w*sc,bh=box.h*sc;
  model={G,t,types,L,P,cell,bb,depth,bw,bh,ox:(G-bw)/2,oy:(G-bh)/2};
@@ -259,8 +292,8 @@ function exportGLB(){
  const cuts=[0];for(let z=1;z<L;z++)if(types.some(q=>q.stack[z]!=q.stack[z-1]))cuts.push(z);cuts.push(L);
  const S=cuts.length-1,parts=colors.map(()=>({map:new Map(),pos:[],idx:[]}));
  const at=(x,y,s)=>{if(x<0||y<0||x>=G||y>=G||s<0||s>=S)return -1;const q=t[y*G+x];return q<0?-1:types[q].stack[cuts[s]]};
- let cur;
- const vert=(x,y,s)=>{const key=(s*(G+1)+y)*(G+1)+x;let i=cur.map.get(key);if(i===undefined){i=cur.pos.length/3;cur.map.set(key,i);cur.pos.push((x-G/2)*cell*u,cuts[s]*P*u,(y-G/2)*cell*u)}return i};
+ let cur;const {px,py}=smooth(t,G);
+ const vert=(x,y,s)=>{const key=(s*(G+1)+y)*(G+1)+x;let i=cur.map.get(key);if(i===undefined){i=cur.pos.length/3;cur.map.set(key,i);const n=y*(G+1)+x;cur.pos.push((px[n]-G/2)*cell*u,cuts[s]*P*u,(py[n]-G/2)*cell*u)}return i};
  const quad=(...p)=>{const [a,b,c,d]=p.map(q=>vert(...q));cur.idx.push(a,b,c,a,c,d)};
  for(let s=0;s<S;s++)for(let y=0;y<G;y++)for(let x=0;x<G;x++){
   const g=at(x,y,s);if(g<0)continue;cur=parts[g];const X=x+1,Y=y+1,T=s+1;
