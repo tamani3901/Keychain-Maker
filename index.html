@@ -1,0 +1,292 @@
+<!DOCTYPE html>
+<html lang="ja"><head><meta charset="utf-8"><meta name="viewport" content="width=device-width,initial-scale=1">
+<title>キーホルダー作成ツール</title>
+<style>
+:root{color-scheme:light dark;--bg:#e9eef0;--card:#fff;--ink:#17262b;--line:#c5d1d5;--acc:#007d79}
+@media(prefers-color-scheme:dark){:root{--bg:#10191c;--card:#1a272b;--ink:#e6eef0;--line:#354a50;--acc:#35b8b0}}
+body{margin:0;background:var(--bg);color:var(--ink);font:14px system-ui,sans-serif}
+main{display:flex;flex-wrap:wrap;gap:12px;padding:12px;align-items:flex-start}
+section{background:var(--card);border-radius:10px;padding:12px;flex:1 1 320px;min-width:0}
+h1{font-size:18px;margin:12px 12px 0}h2{font-size:14px;margin:14px 0 6px;border-bottom:2px solid var(--acc)}
+label{display:flex;justify-content:space-between;gap:8px;margin:6px 0;align-items:center;flex-wrap:wrap}
+input,select,button{font:inherit;color:inherit;background:var(--card);border:1px solid var(--line);border-radius:6px;padding:4px 6px}
+input[type=number]{width:80px}input[type=color]{width:44px;height:32px;padding:2px}
+button{background:var(--acc);color:#fff;border:0;padding:8px 14px}
+canvas{max-width:100%;display:block;margin:auto}
+#view{background:repeating-conic-gradient(#8883 0 25%,#0000 0 50%) 0/16px 16px}
+#info{white-space:pre-line}.mix{display:flex;gap:4px;flex-wrap:wrap;align-items:center;margin:6px 0}
+</style></head><body>
+<h1>キーホルダー作成ツール</h1>
+<main>
+<section>
+<h2>画像</h2>
+<input type="file" id="file" accept="image/*">
+<label>背景を削除する<input type="checkbox" id="bgOn"></label>
+<label>背景色（下の画像をタップでも指定）<input type="color" id="bgColor" value="#ffffff"></label>
+<label>許容範囲<input type="range" id="tol" min="0" max="200" value="40"></label>
+<label>外側の背景だけ削除<input type="checkbox" id="edge" checked></label>
+<canvas id="src" width="0" height="0"></canvas>
+<h2>色（最大4色）</h2>
+<div id="colors"></div>
+<button id="auto">画像から4色を抽出</button>
+<label>柄以外の層・余白の色<select id="base"></select></label>
+<h2>重ね色（自動）</h2>
+<label>色を重ねて中間色を作る<input type="checkbox" id="stack" checked></label>
+<label>重ねる基準（大きいほど重ねにくい）<input type="range" id="th" min="30" max="220" value="100"></label>
+<p>4色を重ねて作れる中間色は自動で使います。下の設定は、暗い方（メイン色）を上下どちらにするかです。</p>
+<label>重ねる方向<select id="dir"><option value="top">メイン色を上</option><option value="bottom">メイン色を下</option></select></label>
+<h2>形</h2>
+<label>穴をつける<input type="checkbox" id="hole" checked></label>
+<label>穴の直径 mm<input type="number" id="hd" value="3" min="1" step="0.5"></label>
+<label>穴の余白 mm<input type="number" id="hm" value="2" min="0.5" step="0.5"></label>
+<label>輪郭の余白 mm<input type="number" id="margin" value="1" min="0" step="0.5"></label>
+<label>厚み mm<input type="number" id="thick" value="2.4" min="0.2" step="0.2"></label>
+<label>積層ピッチ mm<input type="number" id="pitch" value="0.2" min="0.05" step="0.02"></label>
+<label>最大部分の大きさ cm<input type="number" id="size" value="5" min="1" step="0.5"></label>
+<label>メッシュの細かさ<select id="res"><option value="150">軽量</option><option value="250">低</option><option value="350">中</option><option value="500" selected>高</option><option value="800">巨大（重い）</option></select></label>
+<label>柄を入れる層<select id="pmode"><option value="n">層数を指定</option><option value="all">全て</option></select><input type="number" id="pn" value="3" min="1"></label>
+</section>
+<section>
+<h2>プレビュー（真上）</h2>
+<label>表示<select id="pv"><option value="mix">仕上がりの想定（重ね色込み）</option><option value="top">一番上の層の色（GLBの見え方）</option></select></label>
+<canvas id="view" width="0" height="0"></canvas>
+<p>プレビューをタップすると、つながった同じ色の部分を選んで色を変えられます。</p>
+<div id="paint" class="mix" hidden></div><button id="undo">色の変更を1つ戻す</button>
+<p id="info">画像を選ぶとここに表示されます。</p>
+<label>GLBの単位<select id="unit"><option value="0.001">m（GLB規格どおり）</option><option value="1">数値をmmのまま</option></select></label>
+<button id="save">GLBを書き出す</button>
+</section>
+</main>
+<script>
+const $=id=>document.getElementById(id);
+let img=null,model=null,timer,sel=null,edits=[];
+const colors=['#222222','#ffffff','#e53935','#1e88e5'];
+const rgb=h=>[1,3,5].map(i=>parseInt(h.substr(i,2),16));
+const hex=c=>'#'+c.map(v=>Math.round(v).toString(16).padStart(2,'0')).join('');
+const opts=sel=>colors.map((c,i)=>`<option value="${i}" ${i==sel?'selected':''}>色${i+1}</option>`).join('');
+const later=()=>{clearTimeout(timer);model=null;sel=null;$('paint').hidden=true;timer=setTimeout(build,350)};
+
+function drawColors(){
+ $('colors').innerHTML=colors.map((c,i)=>`<label>色${i+1}<span><input type="color" data-i="${i}" value="${c}"> <input data-i="${i}" value="${c}" size="8" maxlength="7"></span></label>`).join('');
+ $('base').innerHTML=opts(+$('base').value||0);
+}
+$('colors').onchange=e=>{const v=e.target.value.trim();if(/^#[0-9a-f]{6}$/i.test(v))colors[e.target.dataset.i]=v.toLowerCase();drawColors();later()};
+$('file').onchange=e=>{const f=e.target.files[0];if(!f)return;const i=new Image();i.onload=()=>{img=i;cut();later()};i.onerror=()=>$('info').textContent='この画像は読み込めません。PNGかJPEGを選んでください。';i.src=URL.createObjectURL(f)};
+
+let work=document.createElement('canvas'),box,raw;
+function cut(){
+ if(!img)return;
+ edits=[];
+ const k=Math.min(1,1200/Math.max(img.width,img.height)),w=work.width=Math.max(1,img.width*k|0),h=work.height=Math.max(1,img.height*k|0);
+ const x=work.getContext('2d',{willReadFrequently:true});x.drawImage(img,0,0,w,h);
+ const d=x.getImageData(0,0,w,h),p=d.data;raw=p.slice();
+ if($('bgOn').checked){
+  const c=rgb($('bgColor').value),t=+$('tol').value;
+  const near=i=>Math.hypot(p[i*4]-c[0],p[i*4+1]-c[1],p[i*4+2]-c[2])<=t;
+  if($('edge').checked){
+   const seen=new Uint8Array(w*h),q=[];
+   const push=i=>{if(!seen[i]&&(near(i)||p[i*4+3]<128)){seen[i]=1;q.push(i)}};
+   for(let i=0;i<w;i++){push(i);push((h-1)*w+i)}for(let j=0;j<h;j++){push(j*w);push(j*w+w-1)}
+   while(q.length){const i=q.pop();p[i*4+3]=0;const a=i%w;if(a)push(i-1);if(a<w-1)push(i+1);if(i>=w)push(i-w);if(i<w*(h-1))push(i+w)}
+  }else for(let i=0;i<w*h;i++)if(near(i))p[i*4+3]=0;
+ }
+ x.putImageData(d,0,0);
+ let a=w,b=h,c=-1,e=-1;
+ for(let j=0;j<h;j++)for(let i=0;i<w;i++)if(p[(j*w+i)*4+3]>127){a=Math.min(a,i);b=Math.min(b,j);c=Math.max(c,i);e=Math.max(e,j)}
+ box=c<0?null:{x:a,y:b,w:c-a+1,h:e-b+1};
+ const s=$('src');s.width=w;s.height=h;s.style.maxHeight='200px';s.getContext('2d').drawImage(work,0,0);
+}
+$('src').onclick=e=>{const s=$('src'),r=s.getBoundingClientRect(),i=((e.clientX-r.left)/r.width*s.width|0),j=((e.clientY-r.top)/r.height*s.height|0),o=(j*s.width+i)*4;$('bgColor').value=hex([raw[o],raw[o+1],raw[o+2]]);$('bgOn').checked=true;cut();later()};
+for(const id of ['bgOn','bgColor','tol','edge'])$(id).onchange=()=>{cut();later()};
+for(const id of ['base','dir','hole','hd','hm','margin','stack','th','thick','pitch','size','res','pmode','pn'])$(id).onchange=later;
+
+$('auto').onclick=()=>{
+ if(!img)return;
+ const p=work.getContext('2d').getImageData(0,0,work.width,work.height).data,s=[];
+ for(let i=0;i<p.length;i+=4*7)if(p[i+3]>127)s.push([p[i],p[i+1],p[i+2]]);
+ if(!s.length)return;
+ const d=(a,b)=>(a[0]-b[0])**2+(a[1]-b[1])**2+(a[2]-b[2])**2,c=[s[0]];
+ while(c.length<4){let best=s[0],bd=-1;for(const v of s){const m=Math.min(...c.map(q=>d(v,q)));if(m>bd){bd=m;best=v}}c.push(best)}
+ for(let n=0;n<8;n++){const sum=c.map(()=>[0,0,0,0]);for(const v of s){let j=0;c.forEach((q,i)=>{if(d(v,q)<d(v,c[j]))j=i});v.forEach((x,i)=>sum[j][i]+=x);sum[j][3]++}
+  sum.forEach((t,i)=>{if(t[3])c[i]=t.slice(0,3).map(x=>x/t[3])})}
+ c.forEach((v,i)=>colors[i]=hex(v));drawColors();later();
+};
+
+// 距離変換（各マスから一番近いマスクまでの距離の2乗）
+function edt(m,G){
+ const out=new Float64Array(G*G),f=new Float64Array(G),v=new Int32Array(G),z=new Float64Array(G+1);
+ for(let i=0;i<G*G;i++)out[i]=m[i]?0:1e12;
+ const pass=(start,step)=>{
+  for(let q=0;q<G;q++)f[q]=out[start+q*step];
+  let k=0;v[0]=0;z[0]=-Infinity;z[1]=Infinity;
+  for(let q=1;q<G;q++){let s;for(;;){const r=v[k];s=(f[q]+q*q-f[r]-r*r)/(2*q-2*r);if(s<=z[k])k--;else break}v[++k]=q;z[k]=s;z[k+1]=Infinity}
+  k=0;for(let q=0;q<G;q++){while(z[k+1]<q)k++;out[start+q*step]=(q-v[k])**2+f[v[k]]}
+ };
+ for(let x=0;x<G;x++)pass(x,G);for(let y=0;y<G;y++)pass(y*G,1);
+ return out;
+}
+function disk(m,G,cx,cy,r,val){
+ for(let y=Math.max(1,cy-r|0);y<=Math.min(G-2,cy+r+1);y++)for(let x=Math.max(1,cx-r|0);x<=Math.min(G-2,cx+r+1);x++)if((x-cx)**2+(y-cy)**2<=r*r)m[y*G+x]=val;
+}
+// 離れた部分を曲線でつなぐ
+function connect(m,G,rad){
+ for(let n=0;n<300;n++){
+  const lab=new Int32Array(G*G),sizes=[0];
+  for(let i=0;i<G*G;i++)if(m[i]&&!lab[i]){const id=sizes.length,q=[i];lab[i]=id;for(let h=0;h<q.length;h++)for(const j of [q[h]-1,q[h]+1,q[h]-G,q[h]+G])if(m[j]&&!lab[j]){lab[j]=id;q.push(j)}sizes.push(q.length)}
+  if(sizes.length<=2)return;
+  const main=sizes.indexOf(Math.max(...sizes)),from=new Int32Array(G*G).fill(-1),q=[];
+  for(let i=0;i<G*G;i++)if(lab[i]==main){from[i]=i;q.push(i)}
+  let hit=-1,src;
+  for(let h=0;h<q.length&&hit<0;h++){const i=q[h],x=i%G;for(const j of [x?i-1:-1,x<G-1?i+1:-1,i-G,i+G]){if(j<0||j>=G*G||from[j]>=0)continue;from[j]=from[i];if(lab[j]){hit=j;src=from[i];break}q.push(j)}}
+  const ax=src%G,ay=src/G|0,bx=hit%G,by=hit/G|0,mx=(ax+bx)/2-(by-ay)*.3,my=(ay+by)/2+(bx-ax)*.3,steps=Math.ceil(Math.hypot(bx-ax,by-ay)*2)+2;
+  for(let s=0;s<=steps;s++){const t=s/steps,u=1-t;disk(m,G,u*u*ax+2*u*t*mx+t*t*bx,u*u*ay+2*u*t*my+t*t*by,rad,1)}
+ }
+}
+
+function build(){
+ if(!img)return;
+ if(!box){$('info').textContent='形にできる部分がありません。背景削除の許容範囲を下げてください。';return}
+ const num=id=>Math.max(0,+$(id).value||0);
+ const S=num('size')*10,M=num('margin'),R=num('hd')/2,W=num('hm'),P=Math.max(.05,num('pitch')),N=+$('res').value;
+ const L=Math.max(1,Math.round(num('thick')/P)),cell=S/N,G=Math.ceil(N*1.6),big=Math.max(box.w,box.h);
+ let k=(S-2*M)/big,fg,out,hole,bb;
+ const c=document.createElement('canvas');c.width=c.height=G;const x=c.getContext('2d',{willReadFrequently:true});
+ let pix;
+ for(let it=0;it<4;it++){
+  if(k<=0)break;
+  const s=k/cell;x.clearRect(0,0,G,G);
+  x.drawImage(work,box.x,box.y,box.w,box.h,(G-box.w*s)/2,(G-box.h*s)/2,box.w*s,box.h*s);
+  pix=x.getImageData(0,0,G,G).data;
+  fg=new Uint8Array(G*G);for(let i=0;i<G*G;i++)fg[i]=pix[i*4+3]>127?1:0;
+  const df=edt(fg,G),mr=(M/cell)**2;
+  out=new Uint8Array(G*G);for(let i=0;i<G*G;i++)out[i]=df[i]<=mr&&i%G>0&&i%G<G-1&&i>=G&&i<G*(G-1)?1:0;
+  connect(out,G,Math.max(M,1)/cell);
+  hole=null;
+  if($('hole').checked){
+   let sx=0,n=0;for(let i=0;i<G*G;i++)if(out[i]){sx+=i%G;n++}
+   let cx=Math.round(sx/n),top=0;while(top<G&&!out[top*G+cx])top++;
+   if(top==G){const i=out.indexOf(1);cx=i%G;top=i/G|0}
+   let cy=top;const need=(R+.5)/cell;
+   while(cy>1&&Math.sqrt(df[cy*G+cx])<need)cy--;
+   const rr=(R+W)/cell;for(let y=cy;y<=top+1;y++)disk(out,G,cx,y,rr,1);
+   disk(out,G,cx,cy,R/cell,0);hole=[cx,cy];
+  }
+  let a=G,b=G,d=0,e=0;for(let i=0;i<G*G;i++)if(out[i]){const u=i%G,v=i/G|0;a=Math.min(a,u);b=Math.min(b,v);d=Math.max(d,u);e=Math.max(e,v)}
+  bb={x:a,y:b,w:d-a+1,h:e-b+1};
+  const err=S-Math.max(bb.w,bb.h)*cell;
+  if(Math.abs(err)<=cell*2||it==3)break;
+  k+=err/big;
+ }
+ if(k<=0||!bb){$('info').textContent='余白や穴が大きさに対して大きすぎます。大きさを増やすか余白を減らしてください。';return}
+ const depth=Math.min(L,$('pmode').value=='all'?L:Math.max(1,num('pn')|0)),base=+$('base').value,top=$('dir').value=='top';
+ // 種類ごとに下から上への色の並びを作る
+ const types=[{view:colors[base],stack:Array(L).fill(base)}];
+ const add=(view,pat)=>types.push({view,stack:Array.from({length:L},(_,z)=>z<L-depth?base:pat(L-1-z))});
+ colors.forEach((col,i)=>add(col,()=>i));
+ // 2色の全組み合わせを、上の層数を変えて中間色にする（約0.8mmで下の色が隠れる想定）
+ const lum=c=>{const [r,g,b]=rgb(c);return .3*r+.6*g+.1*b};
+ if($('stack').checked)for(let i=0;i<4;i++)for(let j=i+1;j<4;j++){
+  if(colors[i]==colors[j])continue;
+  const [main,sub]=lum(colors[i])<=lum(colors[j])?[i,j]:[j,i],up=top?main:sub,down=top?sub:main;
+  for(let n=1;n<depth&&n*P<.76;n++){
+   const a=n*P/.8,A=rgb(colors[up]),B=rgb(colors[down]);
+   add(hex(A.map((v,c)=>v*a+B[c]*(1-a))),fromTop=>fromTop<n?up:down);
+   types.at(-1).note=`色${up+1}×${n}層 ＋ 色${down+1}×${depth-n}層`;
+  }
+ }
+ const pal=types.slice(1).map(t=>rgb(t.view)),t=new Int8Array(G*G).fill(-1);
+ for(let i=0;i<G*G;i++)if(out[i]){
+  if(!fg[i]){t[i]=0;continue}
+  const dist=j=>(pal[j][0]-pix[i*4])**2+(pal[j][1]-pix[i*4+1])**2+(pal[j][2]-pix[i*4+2])**2;
+  let best=0;for(let j=1;j<4;j++)if(dist(j)<dist(best))best=j;
+  // 近い単色がないときだけ重ね色を使う
+  if(dist(best)>(+$('th').value)**2)for(let j=4;j<pal.length;j++)if(dist(j)<dist(best))best=j;
+  t[i]=best+1;
+ }
+ // 境目に出る細かい別色を周りの色にそろえる
+ const src=t.slice();
+ for(let i=G+1;i<G*(G-1)-1;i++){
+  if(src[i]<0||!fg[i])continue;
+  const n={};let same=0,top2=-1,cnt=0;
+  for(const o of [-G-1,-G,-G+1,-1,1,G-1,G,G+1]){const q=src[i+o];if(q<0)continue;if(q==src[i])same++;else{n[q]=(n[q]||0)+1;if(n[q]>cnt){cnt=n[q];top2=q}}}
+  if(same<=2&&cnt>=4)t[i]=top2;
+ }
+ const sc=k/cell,bw=box.w*sc,bh=box.h*sc;
+ model={G,t,types,L,P,cell,bb,depth,bw,bh,ox:(G-bw)/2,oy:(G-bh)/2};
+ for(const e of edits){const i=Math.floor(model.oy+e.v*bh)*G+Math.floor(model.ox+e.u*bw);if(t[i]>=0)for(const j of flood(i))t[j]=e.c+1}
+ render();
+}
+
+// タップした場所とつながった同じ色のマス
+function flood(start){
+ const {G,t,types}=model,view=types[t[start]].view,seen=new Set([start]);
+ for(const i of seen)for(const j of [i-1,i+1,i-G,i+G])if(t[j]>=0&&types[t[j]].view==view)seen.add(j);
+ return seen;
+}
+function render(){
+ const {G,t,types,L,P,cell,bb,depth}=model,top=$('pv').value=='top';
+ const v=$('view');v.width=bb.w;v.height=bb.h;const vx=v.getContext('2d'),d=vx.createImageData(bb.w,bb.h),tc=types.map(q=>rgb(top?colors[q.stack[L-1]]:q.view)),stripe=Math.max(bb.w,bb.h)/80;
+ for(let y=0;y<bb.h;y++)for(let u=0;u<bb.w;u++){const i=(y+bb.y)*G+u+bb.x,q=t[i];if(q>=0)d.data.set([...(sel&&sel.has(i)&&((u+y)/stripe&1)?[255,0,200]:tc[q]),255],(y*bb.w+u)*4)}
+ vx.putImageData(d,0,0);v.style.width='min(100%,500px)';
+ const used=new Set(t),notes=types.filter((q,i)=>q.note&&used.has(i)).map(q=>'重ね色 '+q.note);
+ if($('stack').checked&&depth<2)notes.push('重ね色を使うには柄の層が2層以上必要です');
+ $('info').textContent=[`大きさ ${(bb.w*cell).toFixed(1)} × ${(bb.h*cell).toFixed(1)} mm`,`厚み ${(L*P).toFixed(2)} mm（${L}層）、柄は上から${depth}層`,...notes].join('\n');
+}
+$('pv').onchange=()=>{if(model)render()};
+$('view').onclick=e=>{
+ if(!model)return;
+ const v=$('view'),r=v.getBoundingClientRect(),{G,t,bb}=model;
+ const i=(bb.y+Math.floor((e.clientY-r.top)/r.height*bb.h))*G+bb.x+Math.floor((e.clientX-r.left)/r.width*bb.w);
+ sel=t[i]>=0?flood(i):null;model.seed=i;
+ $('paint').hidden=!sel;
+ $('paint').innerHTML='選んだ部分の色：'+colors.map((c,n)=>`<button data-c="${n}" style="background:${c};border:2px solid #888;color:${rgb(c)[1]>140?'#000':'#fff'}">色${n+1}</button>`).join('')+'<button data-c="-1">選択をやめる</button>';
+ render();
+};
+$('paint').onclick=e=>{
+ const c=e.target.dataset.c;if(c===undefined||!model||!sel)return;
+ if(+c>=0){
+  const {G,t,seed,ox,oy,bw,bh}=model;
+  edits.push({u:(seed%G+.5-ox)/bw,v:((seed/G|0)+.5-oy)/bh,c:+c});
+  for(const j of sel)t[j]=+c+1;
+ }
+ sel=null;$('paint').hidden=true;render();
+};
+$('undo').onclick=()=>{if(edits.length){edits.pop();later()}};
+
+function exportGLB(){
+ const {G,t,types,L,P,cell}=model,u=+$('unit').value;
+ // 色の並びが変わる高さだけで区切る
+ const cuts=[0];for(let z=1;z<L;z++)if(types.some(q=>q.stack[z]!=q.stack[z-1]))cuts.push(z);cuts.push(L);
+ const S=cuts.length-1,parts=colors.map(()=>({map:new Map(),pos:[],idx:[]}));
+ const at=(x,y,s)=>{if(x<0||y<0||x>=G||y>=G||s<0||s>=S)return -1;const q=t[y*G+x];return q<0?-1:types[q].stack[cuts[s]]};
+ let cur;
+ const vert=(x,y,s)=>{const key=(s*(G+1)+y)*(G+1)+x;let i=cur.map.get(key);if(i===undefined){i=cur.pos.length/3;cur.map.set(key,i);cur.pos.push((x-G/2)*cell*u,cuts[s]*P*u,(y-G/2)*cell*u)}return i};
+ const quad=(...p)=>{const [a,b,c,d]=p.map(q=>vert(...q));cur.idx.push(a,b,c,a,c,d)};
+ for(let s=0;s<S;s++)for(let y=0;y<G;y++)for(let x=0;x<G;x++){
+  const g=at(x,y,s);if(g<0)continue;cur=parts[g];const X=x+1,Y=y+1,T=s+1;
+  if(at(x,y,T)!=g)quad([x,y,T],[x,Y,T],[X,Y,T],[X,y,T]);
+  if(at(x,y,s-1)!=g)quad([x,y,s],[X,y,s],[X,Y,s],[x,Y,s]);
+  if(at(X,y,s)!=g)quad([X,y,s],[X,y,T],[X,Y,T],[X,Y,s]);
+  if(at(x-1,y,s)!=g)quad([x,Y,s],[x,Y,T],[x,y,T],[x,y,s]);
+  if(at(x,Y,s)!=g)quad([X,Y,s],[X,Y,T],[x,Y,T],[x,Y,s]);
+  if(at(x,y-1,s)!=g)quad([x,y,s],[x,y,T],[X,y,T],[X,y,s]);
+ }
+ const j={asset:{version:'2.0'},scene:0,scenes:[{nodes:[]}],nodes:[],meshes:[],materials:[],accessors:[],bufferViews:[],buffers:[{}]},bins=[];let off=0;
+ const acc=(arr,type,target,extra)=>{j.bufferViews.push({buffer:0,byteOffset:off,byteLength:arr.byteLength,target});off+=arr.byteLength;bins.push(arr);j.accessors.push({bufferView:j.bufferViews.length-1,componentType:arr instanceof Float32Array?5126:5125,count:arr.length/(type=='VEC3'?3:1),type,...extra});return j.accessors.length-1};
+ parts.forEach((p,i)=>{
+  if(!p.idx.length)return;
+  const f=new Float32Array(p.pos),min=[1/0,1/0,1/0],max=[-1/0,-1/0,-1/0];
+  f.forEach((v,n)=>{min[n%3]=Math.min(min[n%3],v);max[n%3]=Math.max(max[n%3],v)});
+  const name=`color${i+1}_${colors[i]}`,n=j.meshes.length;
+  j.materials.push({name,pbrMetallicRoughness:{baseColorFactor:[...rgb(colors[i]).map(v=>{v/=255;return v<=.04045?v/12.92:((v+.055)/1.055)**2.4}),1],metallicFactor:0,roughnessFactor:.8}});
+  j.meshes.push({name,primitives:[{attributes:{POSITION:acc(f,'VEC3',34962,{min,max})},indices:acc(new Uint32Array(p.idx),'SCALAR',34963),material:n}]});
+  j.nodes.push({name,mesh:n});j.scenes[0].nodes.push(n);
+ });
+ j.buffers[0].byteLength=off;
+ let js=new TextEncoder().encode(JSON.stringify(j));const pad=(4-js.length%4)%4,jb=new Uint8Array(js.length+pad).fill(32);jb.set(js);
+ const head=new Uint32Array([0x46546C67,2,28+jb.length+off,jb.length,0x4E4F534A]);
+ const a=document.createElement('a');a.href=URL.createObjectURL(new Blob([head,jb,new Uint32Array([off,0x004E4942]),...bins],{type:'model/gltf-binary'}));a.download='keychain.glb';a.click();
+}
+$('save').onclick=()=>{if(!model){$('info').textContent='先に画像を選び、プレビューが出てから書き出してください。';return}exportGLB()};
+drawColors();
+</script></body></html>
